@@ -18,8 +18,10 @@ const {
   PORT = 3001
 } = process.env;
 
-// File per salvare il token persistente
-const TOKEN_FILE = path.join(__dirname, '.token');
+// File per salvare il token persistente.
+// In produzione TOKEN_FILE_PATH deve puntare a un disco persistente (es. /var/data/.token):
+// il filesystem del servizio è effimero e il file verrebbe perso a ogni restart/deploy.
+const TOKEN_FILE = process.env.TOKEN_FILE_PATH || path.join(__dirname, '.token');
 
 // Margine di sicurezza per il refresh (5 minuti prima della scadenza)
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
@@ -45,7 +47,11 @@ function getStoredTokenData() {
 
 // Salva i dati del token nel file
 function saveTokenData(tokenData) {
-  fs.writeFileSync(TOKEN_FILE, JSON.stringify(tokenData, null, 2));
+  // Scrittura atomica: un crash a metà scrittura non deve lasciare un file corrotto
+  fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true });
+  const tmpFile = `${TOKEN_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(tokenData, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpFile, TOKEN_FILE);
   console.log('Token salvato in', TOKEN_FILE);
 }
 
@@ -66,8 +72,21 @@ function isTokenExpired(tokenData) {
   return Date.now() >= tokenData.expires_at;
 }
 
+// Refresh in corso: il refresh_token ruota a ogni utilizzo, quindi richieste
+// concorrenti devono condividere lo stesso refresh invece di lanciarne uno a testa
+let refreshInFlight = null;
+
+function refreshToken(tokenData) {
+  if (!refreshInFlight) {
+    refreshInFlight = doRefreshToken(tokenData).finally(() => {
+      refreshInFlight = null;
+    });
+  }
+  return refreshInFlight;
+}
+
 // Refresha il token usando il refresh_token
-async function refreshToken(tokenData) {
+async function doRefreshToken(tokenData) {
   if (!tokenData || !tokenData.refresh_token) {
     console.log('[Token Refresh] Nessun refresh_token disponibile');
     return null;
@@ -214,28 +233,11 @@ async function shopifyGraphQL(query, variables = {}, retryCount = 0) {
 
   const data = await response.json();
 
-  // Controlla se ci sono errori GraphQL relativi all'autenticazione
-  if (data.errors) {
-    const authError = data.errors.find(e =>
-      e.message?.toLowerCase().includes('access denied') ||
-      e.message?.toLowerCase().includes('unauthorized') ||
-      e.extensions?.code === 'ACCESS_DENIED'
-    );
-
-    if (authError && retryCount < MAX_RETRIES) {
-      console.log('[shopifyGraphQL] Errore di autenticazione GraphQL, tentativo di refresh...');
-
-      const tokenData = getStoredTokenData();
-      if (tokenData && tokenData.refresh_token) {
-        const refreshedData = await refreshToken(tokenData);
-        if (refreshedData) {
-          console.log('[shopifyGraphQL] Token refreshato, riprovo la chiamata...');
-          return shopifyGraphQL(query, variables, retryCount + 1);
-        }
-      }
-
-      throw new Error('TOKEN_EXPIRED');
-    }
+  // Un ACCESS_DENIED GraphQL indica uno scope mancante, non un token scaduto
+  // (quello arriva come HTTP 401, gestito sopra): il refresh non lo risolve.
+  const scopeError = data.errors?.find(e => e.extensions?.code === 'ACCESS_DENIED');
+  if (scopeError) {
+    console.error('[shopifyGraphQL] Scope mancante, riautorizzare su /auth:', scopeError.message);
   }
 
   return data;
